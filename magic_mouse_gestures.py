@@ -9,6 +9,7 @@ coarse wheel clicks with no momentum. This daemon fills the gap:
   * one-finger scroll           -> smooth high-resolution scrolling with momentum
   * two-finger double-tap       -> toggle the Activities overview (Mission Control)
   * two-finger swipe left/right -> switch workspace (like swiping between Spaces)
+  * three-finger tap            -> middle click (e.g. minimize a window from its title bar)
 
 It grabs the Magic Mouse exclusively and re-emits pointer motion and buttons
 through a virtual clone. The driver's scroll events are dropped and replaced by
@@ -39,6 +40,12 @@ TAP_MAX_DURATION = 0.30   # a tap's fingers lift within this time
 TAP_MAX_MOVE = 120        # ...and move less than this
 DOUBLE_TAP_WINDOW = 0.60  # max gap between the two taps of a double-tap
 DOUBLE_TAP_ACTIONS = {2: "toggle_overview"}  # fingers -> Gnome method
+# Three-finger tap -> middle click. Fingers never land or lift at exactly the same moment,
+# so a tap is judged on the whole touch session: the fingers must land within one window,
+# lift within another, and all three must be down together for a moment in between.
+TAP3_ARRIVAL_SPREAD = 0.15  # first to last finger landing
+TAP3_LIFT_SPREAD = 0.15     # first to last finger lifting
+TAP3_MAX_DURATION = 0.40    # first finger down to last finger up
 SWIPE_MIN_DX = 620        # horizontal travel (average of both fingers) to count as a swipe
 SWIPE_MIN_RATIO = 1.5     # |dx| must exceed |dy| by this factor (swipes arc a little)
 
@@ -68,6 +75,7 @@ SYN = libevdev.InputEvent(libevdev.EV_SYN.SYN_REPORT, 0)
 class Contact:
     def __init__(self, now):
         self.start = now
+        self.end = None
         self.x0 = self.y0 = self.x = self.y = None
 
     def update(self, axis, value):
@@ -159,6 +167,10 @@ class Scroller:
         if events:
             self.clone.send_events(events + [SYN])
 
+    def middle_click(self):
+        for value in (1, 0):
+            self.clone.send_events([libevdev.InputEvent(libevdev.EV_KEY.BTN_MIDDLE, value), SYN])
+
     def touch(self, contact, now):
         """Called each frame while exactly one finger is on the surface."""
         if contact.x is None or contact.y is None:
@@ -216,6 +228,7 @@ class GestureTracker:
         self.session_max = 0     # most fingers down at once in the current session
         self.session_contacts = []
         self.swiped = False
+        self.clicked = False     # a physical button was pressed during the current session
         self.last_tap = 0.0
         self.last_tap_fingers = 0
         self.buttons_down = 0
@@ -225,6 +238,8 @@ class GestureTracker:
         if code in BUTTONS:
             self.buttons_down += 1 if ev.value else -1
             self.buttons_down = max(self.buttons_down, 0)
+            if ev.value:
+                self.clicked = True
             self.scroller.stop_momentum()
             self.scroller.reset_touch()
             # Re-anchor so finger wobble during the click doesn't count as scroll travel.
@@ -236,6 +251,7 @@ class GestureTracker:
             if ev.value >= 0:
                 if not self.contacts:
                     self.session_max, self.session_contacts, self.swiped = 0, [], False
+                    self.clicked = self.buttons_down > 0
                 self.scroller.stop_momentum()
                 c = Contact(now)
                 self.contacts[self.slot] = c
@@ -244,7 +260,9 @@ class GestureTracker:
                 if len(self.contacts) > 1:
                     self.scroller.reset_touch()
             else:
-                self.contacts.pop(self.slot, None)
+                c = self.contacts.pop(self.slot, None)
+                if c:
+                    c.end = now
                 if not self.contacts:
                     if self.session_max == 1:
                         self.scroller.release(now)
@@ -274,7 +292,34 @@ class GestureTracker:
             # Natural direction, as on macOS: fingers move left -> go to the workspace on the right.
             self.gnome.switch_workspace("right" if dx < 0 else "left")
 
+    def check_three_finger_tap(self, now):
+        cs = self.session_contacts
+        if self.session_max != 3 or self.swiped:
+            return False
+        # Rejection reasons are logged, for tuning.
+        if self.clicked:
+            reason = "button pressed"
+        elif len(cs) != 3:
+            reason = f"{len(cs)} touches (a finger lifted and landed again)"
+        elif now - cs[0].start > TAP3_MAX_DURATION:
+            reason = f"too long ({now - cs[0].start:.2f}s)"
+        elif max(c.start for c in cs) - min(c.start for c in cs) > TAP3_ARRIVAL_SPREAD:
+            reason = f"landing spread {max(c.start for c in cs) - min(c.start for c in cs):.2f}s"
+        elif max(c.end for c in cs) - min(c.end for c in cs) > TAP3_LIFT_SPREAD:
+            reason = f"lift spread {max(c.end for c in cs) - min(c.end for c in cs):.2f}s"
+        elif max(max(abs(c.dx), abs(c.dy)) for c in cs) > TAP_MAX_MOVE:
+            reason = f"moved {max(max(abs(c.dx), abs(c.dy)) for c in cs)}"
+        else:
+            self.last_tap = 0.0
+            self.scroller.middle_click()
+            log.info("three-finger tap -> middle click")
+            return True
+        log.info("three-finger tap rejected: %s", reason)
+        return True
+
     def end_session(self, now):
+        if self.check_three_finger_tap(now):
+            return
         cs = self.session_contacts
         n = self.session_max
         if self.swiped or n not in DOUBLE_TAP_ACTIONS or len(cs) != n:

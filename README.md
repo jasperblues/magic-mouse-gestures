@@ -2,7 +2,8 @@
 
 **Make an Apple Magic Mouse feel like it does on a Mac — on GNOME/Linux.**
 Smooth one-finger scrolling with momentum, two-finger double-tap for the
-overview (Mission Control), and two-finger swipes to switch workspaces (Spaces).
+overview (Mission Control), two-finger swipes to switch workspaces (Spaces), and a
+three-finger tap for middle click.
 One small Python daemon, no root at runtime, no kernel changes.
 
 ```sh
@@ -16,6 +17,7 @@ systemctl --user enable --now ~/projects/magic-mouse-gestures/magic-mouse-gestur
 | One-finger scroll | Smooth high-resolution scrolling, with momentum after a flick |
 | Two-finger double-tap | Toggle the Activities overview (like Mission Control) |
 | Two-finger swipe left/right | Switch workspace, natural direction (like Spaces) |
+| Three-finger tap | Middle click (e.g. minimize a window from its title bar) |
 
 ## Why
 
@@ -66,7 +68,7 @@ Constants at the top of `magic_mouse_gestures.py`:
 
 - **Scrolling:** `SCROLL_GAIN` (speed), `SCROLL_SIGN_X/Y` (direction),
   `MOMENTUM_TAU` (how far a flick glides).
-- **Gestures:** `SWIPE_MIN_DX` (how far to swipe), `DOUBLE_TAP_WINDOW`.
+- **Gestures:** `SWIPE_MIN_DX` (how far to swipe), `DOUBLE_TAP_WINDOW`, `TAP3_*` (three-finger tap timing).
 - **Pointer:** `POINTER_SCALE` slows the pointer below GNOME's minimum speed
   for finer control (1.0 = unchanged). The Magic Mouse tends to feel fast on
   Linux.
