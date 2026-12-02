@@ -3,7 +3,8 @@
 **Make an Apple Magic Mouse feel like it does on a Mac — on GNOME/Linux.**
 Smooth one-finger scrolling with momentum, two-finger double-tap for the
 overview (Mission Control), two-finger swipes to switch workspaces (Spaces), and a
-three-finger tap for middle click.
+three-finger tap for middle click. And no more zooming by accident when you
+press Cmd while a scroll is still gliding.
 One small Python daemon, no root at runtime, no kernel changes.
 
 ```sh
@@ -18,6 +19,7 @@ systemctl --user enable --now ~/projects/magic-mouse-gestures/magic-mouse-gestur
 | Two-finger double-tap | Toggle the Activities overview (like Mission Control) |
 | Two-finger swipe left/right | Switch workspace, natural direction (like Spaces) |
 | Three-finger tap | Middle click (e.g. minimize a window from its title bar) |
+| Scroll while holding Ctrl (or Cmd, with Toshy) | Nothing: no accidental zoom, as on a Mac |
 
 ## Why
 
@@ -27,6 +29,9 @@ Out of the box on Linux, the Magic Mouse is a poor experience:
   finger movement into old-style wheel clicks.
 - **No gestures.** libinput treats the device as a plain mouse, and GNOME only
   supports gestures on touchpads.
+- **Accidental zoom.** GTK apps zoom on Ctrl+scroll, and Toshy turns Cmd into
+  Ctrl. Press Cmd+S while a scroll is still gliding and the window zooms. On a
+  Mac, Cmd+scroll never zooms.
 
 Yet the driver already reports every finger on the touch surface. All the data
 needed for a Mac-like experience is there — nothing was using it. This daemon
@@ -43,6 +48,10 @@ The long-term fix belongs in libinput; see the upstream discussion:
 - Drops the driver's wheel events and computes scrolling from the raw
   multitouch data instead: hi-res wheel events, plus a decaying momentum glide
   after a flick.
+- Drops scrolling, and ends any glide, while a Ctrl key is held on any
+  keyboard. It reads each keyboard's key state (`EVIOCGKEY`) without grabbing
+  it; that covers Toshy's virtual keyboard, which holds the Ctrl it sends for
+  Cmd.
 - Overview: sets the `OverviewActive` property on `org.gnome.Shell` over D-Bus.
 - Workspaces: sends GNOME's default `Super+Page Up` / `Super+Page Down` from a
   minimal virtual keyboard (deliberately not a full keyboard, so remappers like
@@ -69,6 +78,8 @@ Constants at the top of `magic_mouse_gestures.py`:
 - **Scrolling:** `SCROLL_GAIN` (speed), `SCROLL_SIGN_X/Y` (direction),
   `MOMENTUM_TAU` (how far a flick glides).
 - **Gestures:** `SWIPE_MIN_DX` (how far to swipe), `DOUBLE_TAP_WINDOW`, `TAP3_*` (three-finger tap timing).
+- **Zoom:** `CTRL_SCROLL = True` lets Ctrl+scroll through again, if you want
+  to zoom with it.
 - **Pointer:** `POINTER_SCALE` slows the pointer below GNOME's minimum speed
   for finer control (1.0 = unchanged). The Magic Mouse tends to feel fast on
   Linux.

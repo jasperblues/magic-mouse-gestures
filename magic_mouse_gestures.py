@@ -10,6 +10,7 @@ coarse wheel clicks with no momentum. This daemon fills the gap:
   * two-finger double-tap       -> toggle the Activities overview (Mission Control)
   * two-finger swipe left/right -> switch workspace (like swiping between Spaces)
   * three-finger tap            -> middle click (e.g. minimize a window from its title bar)
+  * no zoom by accident         -> scrolling is dropped while Ctrl is held (see CTRL_SCROLL)
 
 It grabs the Magic Mouse exclusively and re-emits pointer motion and buttons
 through a virtual clone. The driver's scroll events are dropped and replaced by
@@ -17,7 +18,9 @@ scrolling computed from the raw touch data.
 """
 
 import argparse
+import array
 import errno
+import fcntl
 import glob
 import logging
 import math
@@ -64,6 +67,12 @@ MOMENTUM_MIN_SPEED = 600  # hi-res units/s needed at lift-off to start momentum
 MOMENTUM_STOP_SPEED = 40  # momentum ends below this speed
 MOMENTUM_TAU = 0.35       # momentum decay time constant (larger = glides further)
 TICK = 0.008              # momentum frame interval
+
+# GTK apps zoom on Ctrl+scroll, and Toshy turns Cmd into Ctrl, so Cmd+S during a momentum glide
+# zooms the window. A Mac never zooms on Cmd+scroll. False drops scrolling (and stops the glide)
+# while either Ctrl key is held on any keyboard; True passes it through as before.
+CTRL_SCROLL = False
+KEYBOARD_RESCAN = 5.0     # seconds between looks for keyboards plugged in or removed
 
 MOTION_CODES = {libevdev.EV_REL.REL_X: 0, libevdev.EV_REL.REL_Y: 1}
 WHEEL_CODES = {libevdev.EV_REL.REL_WHEEL, libevdev.EV_REL.REL_WHEEL_HI_RES,
@@ -128,11 +137,57 @@ class Gnome:
         log.info("workspace %s", direction)
 
 
+class CtrlWatch:
+    """Tells whether a Ctrl key is held on any keyboard, read with EVIOCGKEY, without grabbing.
+
+    The kernel keeps each device's key state even while another program (Toshy) grabs it, and
+    Toshy's own virtual keyboard holds the Ctrl it sends for Cmd, so both are covered.
+    """
+
+    KEY_BYTES = (libevdev.EV_KEY.KEY_MAX.value // 8) + 1
+    EVIOCGKEY = (2 << 30) | (KEY_BYTES << 16) | (ord("E") << 8) | 0x18
+    CTRLS = (libevdev.EV_KEY.KEY_LEFTCTRL.value, libevdev.EV_KEY.KEY_RIGHTCTRL.value)
+
+    def __init__(self):
+        self.fds = {}             # path -> open file
+        self.scanned = 0.0
+
+    def rescan(self, now):
+        self.scanned = now
+        for path in sorted(glob.glob("/dev/input/event*")):
+            if path in self.fds:
+                continue
+            try:
+                f = open(path, "rb")
+                if libevdev.Device(f).has(libevdev.EV_KEY.KEY_LEFTCTRL):
+                    self.fds[path] = f
+                else:
+                    f.close()
+            except OSError:
+                continue
+
+    def held(self, now):
+        if now - self.scanned > KEYBOARD_RESCAN:
+            self.rescan(now)
+        for path, f in list(self.fds.items()):
+            state = array.array("B", bytes(self.KEY_BYTES))
+            try:
+                fcntl.ioctl(f, self.EVIOCGKEY, state)
+            except OSError:      # unplugged
+                f.close()
+                del self.fds[path]
+                continue
+            if any(state[k // 8] >> (k % 8) & 1 for k in self.CTRLS):
+                return True
+        return False
+
+
 class Scroller:
     """Turns single-finger touch motion into smooth hi-res wheel events with momentum."""
 
-    def __init__(self, clone):
+    def __init__(self, clone, ctrl=None):
         self.clone = clone
+        self.ctrl = ctrl           # a CtrlWatch, or None to scroll whatever is held
         self.acc = [0.0, 0.0]      # sub-unit remainders (x, y)
         self.notch = [0, 0]        # hi-res units since the last classic notch (x, y)
         self.reset_touch()
@@ -149,6 +204,11 @@ class Scroller:
         self.velocity = None
 
     def emit(self, hx, hy):
+        if self.ctrl and self.ctrl.held(time.monotonic()):
+            # Ctrl+scroll would zoom: drop it, and end the glide so it can't zoom a moment later.
+            self.acc = [0.0, 0.0]
+            self.stop_momentum()
+            return
         events = []
         for i, (value, hires, lores) in enumerate((
                 (hx, libevdev.EV_REL.REL_HWHEEL_HI_RES, libevdev.EV_REL.REL_HWHEEL),
@@ -366,7 +426,7 @@ def run(path, gnome):
         dev.grab()
         dev.name = dev.name + CLONE_SUFFIX
         clone = dev.create_uinput_device()
-        scroller = Scroller(clone)
+        scroller = Scroller(clone, None if CTRL_SCROLL else CtrlWatch())
         motion_rem = [0.0, 0.0]   # fractional pointer motion carried between frames
         tracker = GestureTracker(gnome, scroller)
         frame = []
