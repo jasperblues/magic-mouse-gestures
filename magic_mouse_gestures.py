@@ -11,6 +11,8 @@ coarse wheel clicks with no momentum. This daemon fills the gap:
   * two-finger swipe left/right -> switch workspace (like swiping between Spaces)
   * three-finger tap            -> middle click (e.g. minimize a window from its title bar)
   * no zoom by accident         -> scrolling is dropped while Ctrl is held (see CTRL_SCROLL)
+  * self-healing                -> if the mouse stops sending touch data (it sometimes drops
+                                   out of multitouch mode), it is reconnected over Bluetooth
 
 It grabs the Magic Mouse exclusively and re-emits pointer motion and buttons
 through a virtual clone. The driver's scroll events are dropped and replaced by
@@ -20,12 +22,14 @@ scrolling computed from the raw touch data.
 import argparse
 import array
 import errno
+import gc
 import fcntl
 import glob
 import logging
 import math
 import os
 import select
+import subprocess
 import time
 from collections import deque
 
@@ -73,6 +77,15 @@ TICK = 0.008              # momentum frame interval
 # while either Ctrl key is held on any keyboard; True passes it through as before.
 CTRL_SCROLL = False
 KEYBOARD_RESCAN = 5.0     # seconds between looks for keyboards plugged in or removed
+
+# Touch-data watchdog. Now and then the Magic Mouse silently stops sending touches (no
+# disconnect, no kernel message) while motion and clicks carry on, so scrolling and gestures
+# die. A Bluetooth reconnect makes the driver switch multitouch back on. Pointer motion with no
+# finger on the surface and no touch event at all, for this many frames over at least this many
+# seconds, counts as stalled: a hand on the mouse normally rests a finger or palm on the surface.
+STALL_MOTION_FRAMES = 500
+STALL_MIN_SECONDS = 15.0
+STALL_RETRY = 300.0       # seconds before another reconnect may be tried
 
 MOTION_CODES = {libevdev.EV_REL.REL_X: 0, libevdev.EV_REL.REL_Y: 1}
 WHEEL_CODES = {libevdev.EV_REL.REL_WHEEL, libevdev.EV_REL.REL_WHEEL_HI_RES,
@@ -389,9 +402,51 @@ class GestureTracker:
             return
         if self.last_tap_fingers == n and now - self.last_tap <= DOUBLE_TAP_WINDOW:
             self.last_tap = 0.0
-            getattr(self.gnome, DOUBLE_TAP_ACTIONS[n])()
+            try:
+                getattr(self.gnome, DOUBLE_TAP_ACTIONS[n])()
+            except GLib.Error as e:  # e.g. GNOME Shell too busy to answer in time
+                log.warning("double-tap action failed: %s", e.message)
         else:
             self.last_tap, self.last_tap_fingers = now, n
+
+
+class TouchWatchdog:
+    """Reconnects the mouse when it keeps moving but has stopped sending touch data."""
+
+    last_reconnect = -STALL_RETRY  # shared across reconnects of the same mouse
+
+    def __init__(self, address):
+        self.address = address
+        self.reset()
+
+    def reset(self):
+        self.frames = 0
+        self.since = None
+
+    def frame(self, frame, fingers_down, now):
+        """Returns True when the mouse was reconnected (its device node is then gone)."""
+        if any(e.type == libevdev.EV_ABS for e in frame) or fingers_down:
+            self.reset()
+            return False
+        if not any(e.code in MOTION_CODES for e in frame):
+            return False
+        if self.since is None:
+            self.since = now
+        self.frames += 1
+        if (self.frames < STALL_MOTION_FRAMES or now - self.since < STALL_MIN_SECONDS
+                or now - TouchWatchdog.last_reconnect < STALL_RETRY or not self.address):
+            return False
+        log.warning("no touch data for %d motion frames over %.0fs: reconnecting %s",
+                    self.frames, now - self.since, self.address)
+        TouchWatchdog.last_reconnect = now
+        self.reset()
+        for verb in ("disconnect", "connect"):
+            try:
+                subprocess.run(["bluetoothctl", verb, self.address], timeout=20,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                log.warning("bluetoothctl %s failed: %s", verb, e)
+        return True
 
 
 def make_keyboard():
@@ -429,6 +484,7 @@ def run(path, gnome):
         scroller = Scroller(clone, None if CTRL_SCROLL else CtrlWatch())
         motion_rem = [0.0, 0.0]   # fractional pointer motion carried between frames
         tracker = GestureTracker(gnome, scroller)
+        watchdog = TouchWatchdog(dev.uniq)
         frame = []
         try:
             while True:
@@ -444,6 +500,8 @@ def run(path, gnome):
                             for e in frame:
                                 tracker.handle(e, now)
                             tracker.frame_done(now)
+                            if watchdog.frame(frame, tracker.contacts, now):
+                                return
                             out = []
                             for e in frame:
                                 if e.code in WHEEL_CODES:
@@ -495,6 +553,9 @@ def main():
             if e.errno != errno.ENODEV:
                 raise
             log.info("Magic Mouse disconnected")
+        # The old virtual clone stays alive while anything (a traceback, a reference cycle)
+        # still holds run()'s locals; free it now, or every reconnect leaves a dead clone behind.
+        gc.collect()
 
 
 if __name__ == "__main__":

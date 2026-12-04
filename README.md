@@ -57,6 +57,10 @@ The long-term fix belongs in libinput; see the upstream discussion:
   minimal virtual keyboard (deliberately not a full keyboard, so remappers like
   Toshy/xwaykeyz leave it alone).
 - Waits for the mouse and re-attaches automatically after sleep or reconnects.
+- Heals a stalled mouse. Now and then the Magic Mouse silently stops sending
+  touch data while the pointer and clicks keep working, so scrolling and
+  gestures die. When the mouse keeps moving with no touch at all, the daemon
+  reconnects it with `bluetoothctl`, which brings multitouch back.
 
 ## Requirements
 
@@ -80,6 +84,8 @@ Constants at the top of `magic_mouse_gestures.py`:
 - **Gestures:** `SWIPE_MIN_DX` (how far to swipe), `DOUBLE_TAP_WINDOW`, `TAP3_*` (three-finger tap timing).
 - **Zoom:** `CTRL_SCROLL = True` lets Ctrl+scroll through again, if you want
   to zoom with it.
+- **Watchdog:** `STALL_MOTION_FRAMES`, `STALL_MIN_SECONDS` (how long a stall
+  lasts before a reconnect), `STALL_RETRY`.
 - **Pointer:** `POINTER_SCALE` slows the pointer below GNOME's minimum speed
   for finer control (1.0 = unchanged). The Magic Mouse tends to feel fast on
   Linux.
