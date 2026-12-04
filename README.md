@@ -66,6 +66,7 @@ The long-term fix belongs in libinput; see the upstream discussion:
 
 - GNOME on Wayland (developed on Fedora 45, GNOME 51)
 - `python3-libevdev`, `python3-gobject`
+- `bluetoothctl` (from `bluez`), used to reconnect a stalled mouse
 - Read access to `/dev/input/event*` and write access to `/dev/uinput`, e.g.
   membership of the `input` group (`sudo usermod -aG input $USER`, then log out
   and in).
@@ -92,7 +93,7 @@ Constants at the top of `magic_mouse_gestures.py`:
 
 Apply changes with `systemctl --user restart magic-mouse-gestures`.
 Logs: `journalctl --user -u magic-mouse-gestures -f`. Run in the foreground
-with `-v` for debugging.
+with `-v` for debugging. Unit tests (no devices touched): `python3 -m unittest`.
 
 ## License
 

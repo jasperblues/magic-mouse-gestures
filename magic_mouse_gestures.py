@@ -81,8 +81,8 @@ KEYBOARD_RESCAN = 5.0     # seconds between looks for keyboards plugged in or re
 # Touch-data watchdog. Now and then the Magic Mouse silently stops sending touches (no
 # disconnect, no kernel message) while motion and clicks carry on, so scrolling and gestures
 # die. A Bluetooth reconnect makes the driver switch multitouch back on. Pointer motion with no
-# finger on the surface and no touch event at all, for this many frames over at least this many
-# seconds, counts as stalled: a hand on the mouse normally rests a finger or palm on the surface.
+# touch event at all, for this many frames over at least this many seconds, counts as stalled:
+# a finger resting on a working mouse still reports small changes in nearly every frame.
 STALL_MOTION_FRAMES = 500
 STALL_MIN_SECONDS = 15.0
 STALL_RETRY = 300.0       # seconds before another reconnect may be tried
@@ -95,6 +95,12 @@ SYN = libevdev.InputEvent(libevdev.EV_SYN.SYN_REPORT, 0)
 
 
 class Contact:
+    """One finger's touch: when it landed and lifted, and where it is now against an anchor.
+
+    The anchor (x0, y0) is its first position; a button press moves it to the current one, so
+    finger wobble during a click isn't counted as travel.
+    """
+
     def __init__(self, now):
         self.start = now
         self.end = None
@@ -217,6 +223,10 @@ class Scroller:
         self.velocity = None
 
     def emit(self, hx, hy):
+        """Sends hi-res wheel units, carrying fractions, plus a classic notch every 120 units.
+
+        Apps that ignore hi-res scrolling still see the classic REL_WHEEL/REL_HWHEEL notches.
+        """
         if self.ctrl and self.ctrl.held(time.monotonic()):
             # Ctrl+scroll would zoom: drop it, and end the glide so it can't zoom a moment later.
             self.acc = [0.0, 0.0]
@@ -287,12 +297,20 @@ class Scroller:
         self.last_tick = now
         vx, vy = self.velocity
         self.emit(vx * dt, vy * dt)
+        if not self.velocity:      # emit() ended the glide (Ctrl held)
+            return
         decay = math.exp(-dt / MOMENTUM_TAU)
         vx, vy = vx * decay, vy * decay
         self.velocity = (vx, vy) if math.hypot(vx, vy) >= MOMENTUM_STOP_SPEED else None
 
 
 class GestureTracker:
+    """Follows the fingers on the surface and turns them into scrolls, taps and swipes.
+
+    Gestures are judged per touch session (first finger down to last finger up), not per
+    frame, because fingers never land or lift at exactly the same moment.
+    """
+
     def __init__(self, gnome, scroller):
         self.gnome = gnome
         self.scroller = scroller
@@ -356,6 +374,8 @@ class GestureTracker:
         if self.swiped or len(self.contacts) != 2:
             return
         a, b = self.contacts.values()
+        # Both fingers must travel the same way, each most of the distance, so one finger
+        # dragging while the other rests doesn't switch workspace.
         if (a.dx > 0) != (b.dx > 0) or min(abs(a.dx), abs(b.dx)) < SWIPE_MIN_DX * 0.7:
             return
         dx, dy = (a.dx + b.dx) / 2, (a.dy + b.dy) / 2
@@ -395,7 +415,7 @@ class GestureTracker:
             return
         cs = self.session_contacts
         n = self.session_max
-        if self.swiped or n not in DOUBLE_TAP_ACTIONS or len(cs) != n:
+        if self.swiped or self.clicked or n not in DOUBLE_TAP_ACTIONS or len(cs) != n:
             return
         is_tap = all(now - c.start <= TAP_MAX_DURATION and max(abs(c.dx), abs(c.dy)) <= TAP_MAX_MOVE for c in cs)
         if not is_tap:
@@ -423,9 +443,13 @@ class TouchWatchdog:
         self.frames = 0
         self.since = None
 
-    def frame(self, frame, fingers_down, now):
-        """Returns True when the mouse was reconnected (its device node is then gone)."""
-        if any(e.type == libevdev.EV_ABS for e in frame) or fingers_down:
+    def frame(self, frame, now):
+        """Returns True when the mouse was reconnected (its device node is then gone).
+
+        Only touch events count as life, not fingers the tracker thinks are down: a stall that
+        starts while a finger rests on the surface never reports that finger's lift.
+        """
+        if any(e.type == libevdev.EV_ABS for e in frame):
             self.reset()
             return False
         if not any(e.code in MOTION_CODES for e in frame):
@@ -442,8 +466,10 @@ class TouchWatchdog:
         self.reset()
         for verb in ("disconnect", "connect"):
             try:
-                subprocess.run(["bluetoothctl", verb, self.address], timeout=20,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                result = subprocess.run(["bluetoothctl", verb, self.address], timeout=20,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if result.returncode:
+                    log.warning("bluetoothctl %s exited with %d", verb, result.returncode)
             except (OSError, subprocess.TimeoutExpired) as e:
                 log.warning("bluetoothctl %s failed: %s", verb, e)
         return True
@@ -474,6 +500,11 @@ def find_magic_mouse():
 
 
 def run(path, gnome):
+    """Drives one Magic Mouse until it goes away.
+
+    Returns normally after the watchdog has reconnected the mouse; raises OSError (ENODEV)
+    when the device disappears, so main() can wait for it to come back.
+    """
     with open(path, "rb") as fd:
         os.set_blocking(fd.fileno(), False)
         dev = libevdev.Device(fd)
@@ -486,42 +517,52 @@ def run(path, gnome):
         tracker = GestureTracker(gnome, scroller)
         watchdog = TouchWatchdog(dev.uniq)
         frame = []
+
+        def feed(events):
+            """Handles events frame by frame; returns True when the watchdog reconnected the mouse."""
+            nonlocal frame
+            for ev in events:
+                if ev.code != libevdev.EV_SYN.SYN_REPORT:
+                    frame.append(ev)
+                    continue
+                now = time.monotonic()
+                for e in frame:
+                    tracker.handle(e, now)
+                tracker.frame_done(now)
+                if watchdog.frame(frame, now):
+                    return True
+                out = []
+                for e in frame:
+                    if e.code in WHEEL_CODES:
+                        continue
+                    axis = MOTION_CODES.get(e.code)
+                    if axis is not None and POINTER_SCALE != 1.0:
+                        motion_rem[axis] += e.value * POINTER_SCALE
+                        whole = int(motion_rem[axis])
+                        motion_rem[axis] -= whole
+                        if not whole:
+                            continue
+                        e = libevdev.InputEvent(e.code, whole)
+                    out.append(e)
+                if out:
+                    clone.send_events(out + [ev])
+                frame = []
+            return False
+
         try:
             while True:
                 timeout = TICK if scroller.velocity else None
                 ready, _, _ = select.select([fd], [], [], timeout)
                 if ready:
                     try:
-                        for ev in dev.events():
-                            if ev.code != libevdev.EV_SYN.SYN_REPORT:
-                                frame.append(ev)
-                                continue
-                            now = time.monotonic()
-                            for e in frame:
-                                tracker.handle(e, now)
-                            tracker.frame_done(now)
-                            if watchdog.frame(frame, tracker.contacts, now):
-                                return
-                            out = []
-                            for e in frame:
-                                if e.code in WHEEL_CODES:
-                                    continue
-                                axis = MOTION_CODES.get(e.code)
-                                if axis is not None and POINTER_SCALE != 1.0:
-                                    motion_rem[axis] += e.value * POINTER_SCALE
-                                    whole = int(motion_rem[axis])
-                                    motion_rem[axis] -= whole
-                                    if not whole:
-                                        continue
-                                    e = libevdev.InputEvent(e.code, whole)
-                                out.append(e)
-                            if out:
-                                clone.send_events(out + [ev])
-                            frame = []
+                        if feed(dev.events()):
+                            return
                     except libevdev.EventsDroppedException:
+                        # Replay the resync (lifted fingers, released buttons) rather than drop it,
+                        # or the tracker keeps ghost touches and the clone a stuck button.
                         frame = []
-                        for _ in dev.sync():
-                            pass
+                        if feed(dev.sync()):
+                            return
                 scroller.tick(time.monotonic())
         finally:
             try:
